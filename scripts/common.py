@@ -161,6 +161,9 @@ NOISY_TOPIC_TOKENS = {
         "index",
         "latest",
         "management",
+        "moved",
+        "moved permanently",
+        "moved temporarily",
         "official",
         "overview",
         "page",
@@ -170,6 +173,8 @@ NOISY_TOPIC_TOKENS = {
         "posts",
         "provide",
         "reference",
+        "redirect",
+        "redirecting",
         "repo",
         "repository",
         "research",
@@ -960,7 +965,7 @@ def taxonomy_bookmark_identity(bookmark: dict[str, Any]) -> str:
 
 
 def taxonomy_bookmark_evidence(bookmark: dict[str, Any]) -> dict[str, Any]:
-    return {
+    evidence = {
         "identity": taxonomy_bookmark_identity(bookmark),
         "id": bookmark.get("id"),
         "title": bookmark.get("name"),
@@ -968,6 +973,11 @@ def taxonomy_bookmark_evidence(bookmark: dict[str, Any]) -> dict[str, Any]:
         "domain": bookmark.get("domain"),
         "resource_type": bookmark.get("classification", {}).get("resource_type"),
     }
+    content = signal_pack_sections(bookmark.get("signal_pack"))["content"]
+    page_title = str(content.get("preferred_title") or "").strip()
+    if page_title and page_title != evidence["title"]:
+        evidence["page_title"] = page_title[:200]
+    return evidence
 
 
 def configure_logging(config: PipelineConfig, level_override: Optional[str] = None, *, write_file: bool = True) -> logging.Logger:

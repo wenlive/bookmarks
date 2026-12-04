@@ -92,6 +92,57 @@ def test_agent_can_assign_part_of_a_mixed_cluster():
         apply_taxonomy_module.build_assignments(response, clusters, {"A", "B"})
 
 
+def test_confident_cross_root_bookmarks_split_even_on_the_same_site():
+    docs = [
+        {"id": "a", "classification": {"category": "数据库/查询", "rule_confidence": 0.95}},
+        {"id": "b", "classification": {"category": "数据库/查询", "rule_confidence": 0.95}},
+        {"id": "c", "classification": {"category": "编程/CMake", "rule_confidence": 0.9}},
+    ]
+    clusterer = cluster_module.BookmarkClusterer()
+    assert clusterer._split_strong_category_groups(docs) == [[docs[0], docs[1]], [docs[2]]]
+
+
+def test_auto_display_keeps_new_topics_out_of_tidy_with_legacy_main_group():
+    roots = {
+        name: {"name": name, "bookmarks": [], "subcategories": {}, "count": 0}
+        for name in ("数据库", "电子书", "待整理")
+    }
+    clusterer = cluster_module.BookmarkClusterer()
+    display = cluster_module.build_display_hierarchy(
+        clusterer, roots, [{"name": "主要主题", "roots": ["数据库"]}], common_module.DEFAULT_DISPLAY_OPTIONS,
+    )
+    assert set(display) == {"数据库", "电子书", "待整理"}
+    assert not display["待整理"]["subcategories"]
+
+
+def test_oversized_topic_with_one_resource_type_is_bounded():
+    bookmarks = [
+        {"url": f"https://example.com/{index}", "name": str(index), "classification": {"resource_type": "文档"}}
+        for index in range(83)
+    ]
+    split = cluster_module.split_oversized_leaf_by_resource_type({"bookmarks": bookmarks}, threshold=40)
+    pages = [page["bookmarks"] for page in split["subcategories"].values()]
+    assert max(map(len, pages)) < 40
+    assert {bookmark["url"] for page in pages for bookmark in page} == {bookmark["url"] for bookmark in bookmarks}
+    assert sum(map(len, pages)) == len(bookmarks)
+
+
+def test_expanded_followup_includes_unresolved_singleton_with_fetch_failure():
+    bookmark = _bookmark(
+        1, name="CMake build guide", url="https://example.com/cmake", domain="example.com",
+        category="待整理", folder=[],
+    )
+    bookmark["classification"].update({"confirmation_bucket": "fetch_blocked", "review_required": True})
+    cluster = {"cluster_id": "example", "destination_root": "待整理", "bookmarks": [bookmark]}
+    args = {"generic_platform_domains": set(), "tidy_root_name": "待整理"}
+    assert followup_module.build_followup_bundles([bookmark], [cluster], **args) == []
+    bundles = followup_module.build_followup_bundles(
+        [bookmark], [cluster], additional_review_roots={"待整理"}, **args,
+    )
+    assert bundles[0]["members"][0]["title"] == "CMake build guide"
+    assert bundles[0]["bookmark_identities"] == ["https://example.com/cmake"]
+
+
 def test_agent_assignment_preserves_distinct_bookmark_fragments(tmp_path):
     base = "https://example.com/docs"
     assignments = tmp_path / "assignments.json"

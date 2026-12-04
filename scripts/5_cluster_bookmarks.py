@@ -1225,6 +1225,20 @@ class BookmarkClusterer:
         return cloned
 
     def _split_strong_category_groups(self, cluster: List[dict]) -> List[List[dict]]:
+        # A shared host must not override two independently accepted roots.
+        accepted_roots: dict[str, list[dict]] = defaultdict(list)
+        remainder = []
+        for bookmark in cluster:
+            classification = bookmark.get("classification", {})
+            category = classification.get("display_category") or classification.get("category", "")
+            confidence = float(classification.get("rule_confidence", 0.0) or 0.0)
+            if not _is_default_or_generic_category(category) and confidence >= 0.72:
+                accepted_roots[category.split("/", 1)[0]].append(bookmark)
+            else:
+                remainder.append(bookmark)
+        if len(accepted_roots) > 1:
+            return [group for _, group in sorted(accepted_roots.items())] + ([remainder] if remainder else [])
+
         if len(cluster) < 3:
             return [cluster]
 
@@ -1711,7 +1725,12 @@ def build_cluster_payloads(
             top_support if dominant_rule_roots else (dominant_categories[0]["share"] if dominant_categories else 0.0),
             4,
         )
-        has_discovered_topic = bool(discovered_topics)
+        has_discovered_topic = any(
+            not clusterer._is_generic_label(topic, discovery_root_name)
+            and not clusterer._is_weak_topic_label(topic)
+            and not _label_matches_source_host(topic, top_domains)
+            for topic in discovered_topics
+        )
         dominant_category = dominant_categories[0]["category"] if dominant_categories else ""
         average_rule_confidence = round(
             sum(float(bookmark.get("classification", {}).get("rule_confidence", 0.0) or 0.0) for bookmark in cluster) / len(cluster),
@@ -2512,13 +2531,25 @@ def split_oversized_leaf_by_resource_type(payload: dict, threshold: int = 40) ->
         for name, items in resource_groups.items()
         if len(items) >= 3
     }
-    if len(substantial_groups) < 2:
-        return result
-
     grouped_ids = {id(bookmark) for items in substantial_groups.values() for bookmark in items}
     leftovers = [bookmark for bookmark in bookmarks if id(bookmark) not in grouped_ids]
     if leftovers:
         substantial_groups.setdefault("其他", []).extend(leftovers)
+
+    # Keep each resource folder browsable even when one resource type dominates.
+    bounded_groups: dict[str, list[dict]] = {}
+    page_limit = max(threshold - 1, 1)
+    for name, items in sorted(substantial_groups.items(), key=lambda item: (-len(item[1]), item[0])):
+        if len(items) <= page_limit:
+            bounded_groups[name] = items
+            continue
+        ordered = sorted(items, key=lambda bookmark: (str(bookmark.get("name") or "").casefold(), bookmark.get("url") or ""))
+        page_count = (len(ordered) + page_limit - 1) // page_limit
+        page_size = (len(ordered) + page_count - 1) // page_count
+        for page, start in enumerate(range(0, len(ordered), page_size), 1):
+            bounded_groups[f"{name} {page}"] = ordered[start:start + page_size]
+    if len(bounded_groups) < 2:
+        return result
 
     result["bookmarks"] = []
     result["subcategories"] = {
@@ -2534,7 +2565,7 @@ def split_oversized_leaf_by_resource_type(payload: dict, threshold: int = 40) ->
             "source_folder_quality_score": 0.0,
             "merge_from_categories": list(result.get("merge_from_categories") or []),
         }
-        for name, items in sorted(substantial_groups.items(), key=lambda item: (-len(item[1]), item[0]))
+        for name, items in bounded_groups.items()
     }
     result["preserve_children"] = True
     return result
@@ -2577,7 +2608,7 @@ def build_display_hierarchy(
         and display_options.get("grouping_mode") == "auto"
         and len(root_groups) == 1
         and str(root_groups[0].get("name") or "").strip() == str(display_options.get("main_group_name", "主要主题"))
-        and set(root_groups[0].get("roots") or []) == normal_roots
+        and set(root_groups[0].get("roots") or []).issubset(normal_roots)
     )
     if not root_groups or legacy_main_group_only:
         root_groups = build_auto_root_groups(display_root_hierarchy, display_options)
@@ -2590,6 +2621,11 @@ def build_display_hierarchy(
         for item in root_groups
     ]
     assigned_roots = {root for spec in specs for root in spec["roots"]}
+    if display_options.get("grouping_mode") == "auto":
+        # A user taxonomy can gain roots during follow-up. Keep those roots visible.
+        new_roots = [root for root in display_root_hierarchy if root in normal_roots and root not in assigned_roots]
+        specs.extend({"name": root, "roots": [root]} for root in new_roots)
+        assigned_roots.update(new_roots)
     remaining_roots = [
         root
         for root in display_root_hierarchy
@@ -2889,6 +2925,11 @@ def generate_quality_report(
         profile for profile in cluster_profiles
         if profile.get("destination_root") == tidy_root_name
     ]
+    tidy_fetch_statuses: Counter[str] = Counter()
+    tidy_confirmation_buckets: Counter[str] = Counter()
+    for profile in tidy_clusters:
+        tidy_fetch_statuses.update(profile.get("fetch_status_counts", {}))
+        tidy_confirmation_buckets.update(profile.get("confirmation_bucket_counts", {}))
     mixed_clusters = [
         profile for profile in cluster_profiles
         if len(profile.get("dominant_categories", [])) > 1
@@ -3200,6 +3241,12 @@ def generate_quality_report(
             }
             for profile in sorted(tidy_clusters, key=lambda item: -len(item.get("bookmarks", [])))[:10]
         ],
+        "tidy_breakdown": {
+            "bookmark_count": sum(len(profile.get("bookmarks", [])) for profile in tidy_clusters),
+            "singleton_count": sum(len(profile.get("bookmarks", [])) == 1 for profile in tidy_clusters),
+            "fetch_status_counts": dict(tidy_fetch_statuses.most_common()),
+            "confirmation_bucket_counts": dict(tidy_confirmation_buckets.most_common()),
+        },
         "largest_mixed_clusters": [
             {
                 "cluster_id": profile.get("cluster_id"),

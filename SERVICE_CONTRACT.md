@@ -263,6 +263,7 @@ follow-up 必须一起读：
 - 允许是 fenced `json` 代码块，导入脚本会兼容
 - 响应必须通过 `scripts/apply_taxonomy_response.py` 回灌
 - agent 如果负责完整工作流，不能只生成 prompt 就停下
+- follow-up 可用 `--include-unresolved` 补审「待整理」和「发现主题」，包括单条候选及网页抓取失败项。抓取失败本身不提供主题证据，仍需依据标题、URL 或已有内容确认归属。
 - 配套 JSON 中每个簇或候选包的 `members` 提供完整的标题、URL 和身份。整簇赋类前应检查全部成员。
 - 对于混合簇，可以为 `cluster_assignments` 条目提供可选的 `bookmark_identities`。它必须是当前簇或候选包中一组非空的身份列表，省略时赋类应用到整个簇。同一书签的同置信度冲突会拒绝导入。
 - 新证据包使用保留片段的已保存 URL 标识书签，因此页面内不同锚点可以分别赋类。已有的生成规则和基于 canonical URL 的赋类仍可加载。
