@@ -160,23 +160,38 @@ def build_assignments(
 ) -> dict[str, dict[str, Any]]:
     cluster_map = _assignment_targets(clusters_payload)
     assignments: dict[str, dict[str, Any]] = {}
+    uncategorized = set(response.get("uncategorized_cluster_ids", []))
+    unknown = uncategorized.difference(cluster_map)
+    if unknown:
+        raise ValueError(f"uncategorized_cluster_ids 包含未知 cluster_id: {sorted(unknown)}")
     for item in response.get("cluster_assignments", []):
         cluster_id = str(item.get("cluster_id") or "").strip()
         category = str(item.get("category") or "").strip()
         confidence_label = str(item.get("confidence") or "").strip().lower()
         if cluster_id not in cluster_map:
             raise ValueError(f"未知 cluster_id: {cluster_id}")
+        if cluster_id in uncategorized:
+            raise ValueError(f"{cluster_id} 同时出现在赋类和未归类列表中")
         if category not in category_paths:
             raise ValueError(f"{cluster_id} 指向未知 category: {category}")
         if confidence_label not in CONFIDENCE_VALUES:
             raise ValueError(f"{cluster_id} confidence 非法: {confidence_label}")
         confidence = CONFIDENCE_VALUES[confidence_label]
-        for identity in cluster_map[cluster_id].get("bookmark_identities", []):
+        members = cluster_map[cluster_id].get("bookmark_identities", [])
+        selected = item.get("bookmark_identities", members)
+        if "bookmark_identities" in item and (
+            not isinstance(selected, list) or not selected
+            or any(not isinstance(identity, str) or not identity or identity not in members for identity in selected)
+        ):
+            raise ValueError(f"{cluster_id} 的 bookmark_identities 必须是该簇成员的非空列表")
+        for identity in selected:
             if not identity:
                 continue
             existing = assignments.get(identity)
             if existing and float(existing.get("confidence", 0.0)) > confidence:
                 continue
+            if existing and existing["confidence"] == confidence and existing["category"] != category:
+                raise ValueError(f"{cluster_id} 包含同置信度的冲突赋类")
             assignments[identity] = {
                 "category": category,
                 "confidence": confidence,
@@ -184,9 +199,8 @@ def build_assignments(
                 "source_cluster_id": cluster_id,
                 "source": "llm_cluster_assignment",
             }
-    for cluster_id in response.get("uncategorized_cluster_ids", []):
-        if cluster_id not in cluster_map:
-            raise ValueError(f"uncategorized_cluster_ids 包含未知 cluster_id: {cluster_id}")
+            if clusters_payload.get("assignment_identity") == "bookmark_url":
+                assignments[identity]["identity_kind"] = "bookmark_url"
     return assignments
 
 
@@ -283,7 +297,7 @@ def main() -> int:
     else:
         root_groups = normalize_root_groups([], category_paths)
 
-    if response.get("cluster_assignments"):
+    if response.get("cluster_assignments") or response.get("uncategorized_cluster_ids"):
         clusters_payload = json.loads(clusters_file.read_text(encoding="utf-8"))
         if clusters_payload.get("schema_version") not in {
             TAXONOMY_BOOTSTRAP_CLUSTERS_SCHEMA_VERSION,

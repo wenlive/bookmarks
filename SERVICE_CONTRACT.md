@@ -38,6 +38,7 @@ description: 面向外部人类使用者和 agent 的本地服务契约。说明
 
 - 书签 HTML：Chrome 导出的 Netscape Bookmark 文件
 - 配置文件：通常是 `skill_config.json`
+- 相对路径和省略的默认路径都以配置文件所在目录为基准。需要复用另一工作目录的抓取缓存时，可在当前配置中为 `fetch_options.cache_file` 指定该文件的路径。
 
 默认路径：
 
@@ -55,7 +56,9 @@ config:     skill_config.json
 可选输入语义：
 
 - 如果 generated taxonomy / assignments 存在，正常运行会自动消费
-- 如果抓取缓存存在，抓取阶段会优先复用已有成功结果，除非显式清理或强制重抓
+- 抓取缓存按原始 URL 规范化后、去掉片段进行匹配。它复用已有成功结果，历史 URL 即使暂时离开当前导出也会保留。分类和输出仍各自保留原书签的 URL 和片段。
+- 新 URL 首次在线抓取。近期失败结果会复用，默认 24 小时后重试，可用 `--retry-failed-after-hours 0` 立即重试失败项，或用 `--force-refetch` 重新抓取已缓存项。代理后的显式直连重试无需等待此间隔。
+- 网络恢复后可用 `--retry-transient` 提前重试超时、DNS/连接失败及服务端错误，仍复用成功与未到期的其他结果。
 
 ## 输出契约
 
@@ -166,6 +169,16 @@ export all_proxy=socks5://127.0.0.1:7897
 - 对代理后仍 unresolved 的条目做一次 direct retry
 - 最终统计会保留多轮抓取信息，而不是只保留最后一跳
 
+### 离线运行
+
+```powershell
+python organize.py data/bookmarks.html skill_config.json --offline
+```
+
+这个模式从当前 HTML 重新解析书签，按 URL 合并已有网页元数据，使用临时的 `fetch_output/v2` 做分类，并照常生成聚类、HTML 和分类质量报告。缓存缺失时使用本地书签信号。
+离线模式跳过链接健康检查，不产生新的抓取报告；除非用户显式请求清理，否则会保留先前的抓取缓存和抓取报告。
+可同时指定 `--bootstrap-taxonomy`，运行到分类后生成 bootstrap 的 prompt 和证据 JSON。
+
 ### 3. taxonomy bootstrap
 
 ```bash
@@ -213,6 +226,7 @@ export all_proxy=socks5://127.0.0.1:7897
 
 当前抓取层还显式包含这些通用能力：
 
+- `--public-only` 跳过本地地址、含常见凭据参数的链接及同类重定向目标，书签仍进入整理结果
 - per-host throttle
 - per-batch atomic checkpoint and resumable cache
 - same-origin warmup retry
@@ -249,6 +263,9 @@ follow-up 必须一起读：
 - 允许是 fenced `json` 代码块，导入脚本会兼容
 - 响应必须通过 `scripts/apply_taxonomy_response.py` 回灌
 - agent 如果负责完整工作流，不能只生成 prompt 就停下
+- 配套 JSON 中每个簇或候选包的 `members` 提供完整的标题、URL 和身份。整簇赋类前应检查全部成员。
+- 对于混合簇，可以为 `cluster_assignments` 条目提供可选的 `bookmark_identities`。它必须是当前簇或候选包中一组非空的身份列表，省略时赋类应用到整个簇。同一书签的同置信度冲突会拒绝导入。
+- 新证据包使用保留片段的已保存 URL 标识书签，因此页面内不同锚点可以分别赋类。已有的生成规则和基于 canonical URL 的赋类仍可加载。
 
 ### 导入命令
 

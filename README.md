@@ -61,7 +61,17 @@ export all_proxy=socks5://127.0.0.1:7897
 output/organized_bookmarks.html
 ```
 
-## 先不要误解这些行为
+Windows PowerShell 可用同一个 Python 入口。先生成个人分类证据包，或直接离线整理：
+
+```powershell
+python organize.py data/bookmarks.html skill_config.json --offline --bootstrap-taxonomy
+python organize.py data/bookmarks.html skill_config.json --offline
+```
+
+`--offline` 使用导出的书签、本地生成规则和已有抓取缓存。省略它会联网获取新增 URL 和到期的失败项，已有成功结果直接复用。可加 `--public-only` 跳过本地地址和带凭据的链接。
+可在自己的配置 JSON 中用可选字符串 `taxonomy_preferences` 表达浏览偏好，例如「顶层按主题组织，工具放在相关主题下」。两阶段的 Agent prompt 都会读取它。
+
+## 运行行为
 
 - 原始 Chrome 文件夹路径只是弱上下文，不是强主题证据
 - `github.com`、`zhihu.com`、`csdn.net`、`medium.com` 等通用平台默认不是 topic domain

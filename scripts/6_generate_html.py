@@ -64,7 +64,7 @@ class BookmarkHTMLGenerator:
         icon = bookmark.get("icon", "")
         icon_attr = f' ICON="{self.escape_html(icon)}"' if icon else ""
         indent = "    " * level
-        return f'{indent}<DT><A HREF="{url}" ADD_DATE="{add_date}"{icon_attr}>{name}</A>\n'
+        return f'{indent}<DT><A HREF="{url}" ADD_DATE="{self.escape_html(str(add_date))}"{icon_attr}>{name}</A>\n'
 
     def generate_folder(self, node: dict, level: int = 2) -> str:
         self.folder_count += 1

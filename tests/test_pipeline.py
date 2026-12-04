@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -43,6 +45,87 @@ def test_parse_bookmarks_deduplicates_urls():
     assert result["stats"]["duplicate_count"] == 1
     assert result["stats"]["duplicates"][0]["url"] == "https://docs.python.org/3/"
     assert "docs.python.org" in result["stats"]["top_domains"]
+
+
+def test_parse_bookmarks_uses_list_boundaries_for_sibling_folders(tmp_path):
+    sample = tmp_path / "sample.html"
+    sample.write_text(
+        """<DL><p>
+        <DT><H3 PERSONAL_TOOLBAR_FOLDER="true">Toolbar</H3><DL><p>
+          <DT><H3>First</H3><DL><p>
+            <DT><H3>Other Bookmarks</H3><DL><p>
+              <DT><A HREF="https://example.com/a">A &amp; B</A>
+            </DL><p>
+            <DT><A HREF="https://example.com/b">B</A>
+          </DL><p>
+          <DT><H3>Second</H3><DL><p>
+            <DT><A HREF="http://[::1]:8080/c">C</A>
+          </DL><p>
+        </DL><p></DL><p>""",
+        encoding="utf-8",
+    )
+    result = parse_bookmarks_module.parse_bookmarks(sample)
+    assert [item["original_folder_path"] for item in result["bookmarks"]] == [
+        ["First", "Other Bookmarks"], ["First"], ["Second"],
+    ]
+    assert result["stats"]["all_folders"] == ["First", "First/Other Bookmarks", "Second"]
+    assert result["bookmarks"][0]["name"] == "A & B"
+    assert result["bookmarks"][2]["fetch_normalized_url"] == "http://[::1]:8080/c"
+
+
+def test_agent_can_assign_part_of_a_mixed_cluster():
+    clusters = {
+        "schema_version": common_module.TAXONOMY_BOOTSTRAP_CLUSTERS_SCHEMA_VERSION,
+        "clusters": [{"cluster_id": "mixed", "bookmark_identities": ["a", "b", "c"]}],
+    }
+    response = {"cluster_assignments": [
+        {"cluster_id": "mixed", "category": "A", "confidence": "high", "bookmark_identities": ["a"]},
+        {"cluster_id": "mixed", "category": "B", "confidence": "high", "bookmark_identities": ["b"]},
+    ]}
+    assignments = apply_taxonomy_module.build_assignments(response, clusters, {"A", "B"})
+    assert {key: item["category"] for key, item in assignments.items()} == {"a": "A", "b": "B"}
+    response["cluster_assignments"][1]["bookmark_identities"] = ["a"]
+    with pytest.raises(ValueError, match="冲突赋类"):
+        apply_taxonomy_module.build_assignments(response, clusters, {"A", "B"})
+    response["cluster_assignments"][1]["bookmark_identities"] = ["foreign"]
+    with pytest.raises(ValueError, match="该簇成员"):
+        apply_taxonomy_module.build_assignments(response, clusters, {"A", "B"})
+
+
+def test_agent_assignment_preserves_distinct_bookmark_fragments(tmp_path):
+    base = "https://example.com/docs"
+    assignments = tmp_path / "assignments.json"
+    assignments.write_text(json.dumps({
+        "schema_version": common_module.BOOKMARK_TAXONOMY_ASSIGNMENTS_SCHEMA_VERSION,
+        "assignments": {
+            f"{base}#setup": {"category": "Installation", "identity_kind": "bookmark_url"},
+            base: {"category": "Overview", "identity_kind": "bookmark_url"},
+        },
+    }), encoding="utf-8")
+    classifier = classify_module.BookmarkClassifier(assignment_file=assignments)
+    assert classifier._lookup_assignment({"url": f"{base}#setup"})["category"] == "Installation"
+    assert classifier._lookup_assignment({"url": base})["category"] == "Overview"
+    assert classifier._lookup_assignment({"url": f"{base}#usage"}) is None
+
+
+def test_offline_entrypoint_preserves_fetch_cache_and_uses_current_input(tmp_path):
+    config_file = tmp_path / "skill_config.json"
+    config_file.write_text("{}", encoding="utf-8")
+    config = common_module.PipelineConfig.load(config_file)
+    cache = config.paths.enriched_file
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(b"previous fetch cache")
+
+    subprocess.run(
+        [sys.executable, str(ROOT / "organize.py"), str(ROOT / "tests/fixtures/sample_bookmarks.html"),
+         str(config_file), "--offline"],
+        cwd=tmp_path, check=True,
+    )
+
+    output = config.paths.html_output.read_text(encoding="utf-8")
+    assert "https://docs.python.org/3/" in output
+    assert cache.read_bytes() == b"previous fetch cache"
+    assert not config.paths.fetch_hotspots_report_file.exists()
 
 
 def test_parse_bookmarks_normalizes_url_identity_but_keeps_distinct_fragments(tmp_path):
@@ -807,6 +890,77 @@ def test_fetch_step_reuses_cache_across_id_changes_and_preserves_bookmark_rows(t
     assert all(bookmark["metadata"]["title"] == "Cached Docs" for bookmark in result["bookmarks"])
 
 
+def test_incremental_fetch_keeps_absent_history_and_deduplicates_new_urls(tmp_path, monkeypatch):
+    url = "https://example.com"
+    parsed = tmp_path / "parsed.json"
+    cached = tmp_path / "cache.json"
+    config_path = tmp_path / "skill_config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    config = common_module.PipelineConfig.load(config_path)
+    logger = common_module.configure_logging(config, write_file=False)
+    requested = []
+
+    async def fake_batch(bookmarks, *_args, **_kwargs):
+        requested.extend(item["url"] for item in bookmarks)
+        return [
+            {**item, "metadata": {
+                "fetch_status": "timeout" if "/transient" in item["url"] else "success",
+                "title": "Cached title",
+            }}
+            for item in bookmarks
+        ]
+
+    monkeypatch.setattr(fetch_module, "process_batch", fake_batch)
+
+    def run(paths):
+        parsed.write_text(json.dumps({"bookmarks": [
+            {"id": str(index), "url": url + path, "name": path, "domain": "example.com"}
+            for index, path in enumerate(paths)
+        ]}), encoding="utf-8")
+        return asyncio.run(fetch_module.fetch_webpage_info_async(parsed, cached, config.fetch_options, logger))
+
+    run(["/old"])
+    second = run(["/new#one", "/new#two", "/transient"])
+    assert requested == [url + "/old", url + "/new#one", url + "/transient"]
+    assert second["stats"]["requested_url_count"] == 2
+    assert [item["url"] for item in second["retained_bookmarks"]] == [url + "/old"]
+    third = run(["/transient", "/old", "/new#two"])
+    assert third["stats"]["requested_url_count"] == 0
+    assert third["stats"]["reused_count"] == 3
+    assert [item["name"] for item in third["bookmarks"]] == ["/transient", "/old", "/new#two"]
+    failure = third["bookmarks"][0]
+    assert fetch_module.should_retry_bookmark(failure, False, retry_after_hours=24, retry_transient=True)
+    assert not fetch_module.should_retry_bookmark(failure, False, retry_after_hours=24)
+
+
+def test_offline_fetch_uses_cached_metadata_for_the_current_bookmark(tmp_path):
+    config_file = tmp_path / "skill_config.json"
+    config_file.write_text("{}", encoding="utf-8")
+    config = common_module.PipelineConfig.load(config_file)
+    cache = config.paths.enriched_file
+    cache.parent.mkdir(parents=True)
+    url = "https://example.com/docs"
+    cache.write_text(json.dumps({"retained_bookmarks": [
+        {"url": url, "metadata": {"fetch_status": "success", "title": "Historical title"}}
+    ]}), encoding="utf-8")
+    original_cache = cache.read_bytes()
+    config.paths.parsed_file.write_text(json.dumps({"bookmarks": [
+        {"id": "new-id", "url": url + "#usage", "name": "Current title"},
+        {"id": "unknown", "url": url + "/new", "metadata": {}},
+    ]}), encoding="utf-8")
+    output = tmp_path / "offline.json"
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "3_fetch_webpage_info.py"), "--config", str(config_file),
+         "--offline", "--output", str(output)],
+        check=True,
+    )
+    result = json.loads(output.read_text(encoding="utf-8"))["bookmarks"]
+    assert result[0]["name"] == "Current title"
+    assert result[0]["metadata"]["title"] == "Historical title"
+    assert result[1]["metadata"] == {}
+    assert cache.read_bytes() == original_cache
+
+
 def test_cluster_and_generate_html_include_review_hierarchy():
     bookmark = {
         "id": "broken_1",
@@ -1356,7 +1510,7 @@ def test_taxonomy_bootstrap_generates_prompt_and_cluster_payload(tmp_path):
     )
 
     subprocess.run(
-        ["python3", "scripts/generate_taxonomy_bootstrap.py", "--config", str(config_file), "--max-clusters", "5"],
+        [sys.executable, "scripts/generate_taxonomy_bootstrap.py", "--config", str(config_file), "--max-clusters", "5"],
         cwd=ROOT,
         check=True,
     )
@@ -1529,7 +1683,7 @@ def test_apply_taxonomy_response_generates_files_and_classifier_uses_assignment(
     )
 
     subprocess.run(
-        ["python3", "scripts/apply_taxonomy_response.py", "--config", str(config_file), "--response", str(response_file)],
+        [sys.executable, "scripts/apply_taxonomy_response.py", "--config", str(config_file), "--response", str(response_file)],
         cwd=ROOT,
         check=True,
     )
@@ -1667,7 +1821,7 @@ def test_apply_taxonomy_response_merge_existing_preserves_root_groups_and_upgrad
 
     subprocess.run(
         [
-            "python3",
+            sys.executable,
             "scripts/apply_taxonomy_response.py",
             "--config",
             str(config_file),
@@ -2159,12 +2313,12 @@ def test_cli_respects_config_and_creates_outputs(tmp_path):
     fixture_copy = fixtures_dir / "sample_bookmarks.html"
     fixture_copy.write_text(sample.read_text(encoding="utf-8"), encoding="utf-8")
 
-    subprocess.run(["python3", "scripts/1_copy_bookmark.py", "--config", str(cfg)], cwd=ROOT, check=True)
-    subprocess.run(["python3", "scripts/2_parse_bookmarks.py", "--config", str(cfg)], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, "scripts/1_copy_bookmark.py", "--config", str(cfg)], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, "scripts/2_parse_bookmarks.py", "--config", str(cfg)], cwd=ROOT, check=True)
     write_enriched_fixture(tmp_path / "runtime" / "data" / "parsed.json", tmp_path / "runtime" / "data" / "enriched.json")
-    subprocess.run(["python3", "scripts/4_classify_bookmarks.py", "--config", str(cfg)], cwd=ROOT, check=True)
-    subprocess.run(["python3", "scripts/5_cluster_bookmarks.py", "--config", str(cfg)], cwd=ROOT, check=True)
-    subprocess.run(["python3", "scripts/6_generate_html.py", "--config", str(cfg)], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, "scripts/4_classify_bookmarks.py", "--config", str(cfg)], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, "scripts/5_cluster_bookmarks.py", "--config", str(cfg)], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, "scripts/6_generate_html.py", "--config", str(cfg)], cwd=ROOT, check=True)
 
     assert (tmp_path / "runtime" / "output" / "organized.html").exists()
     assert (tmp_path / "runtime" / "output" / "reports" / "needs_confirmation.json").exists()
@@ -3197,7 +3351,7 @@ def test_require_payload_schema_rejects_stale_stage_outputs(tmp_path):
     stale_fetch.write_text(json.dumps({"bookmarks": [], "stats": {}}, ensure_ascii=False), encoding="utf-8")
 
     result = subprocess.run(
-        ["python3", "scripts/4_classify_bookmarks.py", "--input", str(stale_fetch), "--output", str(tmp_path / "classified.json")],
+        [sys.executable, "scripts/4_classify_bookmarks.py", "--input", str(stale_fetch), "--output", str(tmp_path / "classified.json")],
         cwd=ROOT,
         capture_output=True,
         text=True,

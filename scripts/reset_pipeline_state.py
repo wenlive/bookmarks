@@ -2,6 +2,7 @@
 """Reset generated pipeline state."""
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
 
@@ -35,12 +36,22 @@ def clear_fetch_cache(config, logger, *, protect: set[Path] | None = None) -> in
 
 def reset_pipeline_outputs(config, logger, *, protect: set[Path] | None = None) -> int:
     protect = {path.resolve() for path in (protect or set())}
+    protect.update((
+        config.config_path.resolve(),
+        config.paths.user_taxonomy_file.resolve(),
+        config.paths.bookmark_assignment_file.resolve(),
+    ))
     removed = 0
     targets = pipeline_generated_paths(config)
+    log_path = config.paths.log_file.resolve()
+    for handler in list(logger.handlers):
+        if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).resolve() == log_path:
+            logger.removeHandler(handler)
+            handler.close()
 
     for directory in targets["directories"]:
         resolved = directory.resolve()
-        if resolved in protect:
+        if any(path == resolved or resolved in path.parents for path in protect):
             logger.info("跳过清理受保护目录: %s", resolved)
             continue
         removed += int(_remove_path(resolved, logger))
@@ -66,7 +77,7 @@ def main() -> int:
         parser.error("请至少选择 --clear-fetch-cache 或 --reset-all")
 
     config = load_config_from_args(args)
-    logger = configure_logging(config, args.log_level)
+    logger = configure_logging(config, args.log_level, write_file=not args.reset_all)
     protect = set()
     if args.source is not None:
         protect.add(args.source.resolve())

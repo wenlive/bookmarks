@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -337,21 +338,17 @@ class JsonFormatter(logging.Formatter):
 
 
 DEFAULT_PATHS = {
-    "bookmark_file": ROOT_DIR / "data" / "bookmarks.html",
-    "copied_bookmark_file": ROOT_DIR / "data" / "bookmarks.html",
-    "parsed_file": ROOT_DIR / "data" / "parsed_bookmarks.json",
-    "enriched_file": ROOT_DIR / "data" / "bookmarks_with_info.json",
-    "classified_file": ROOT_DIR / "data" / "classified_bookmarks.json",
-    "clustering_file": ROOT_DIR / "data" / "clustering_result.json",
-    "html_output": ROOT_DIR / "output" / "organized_bookmarks.html",
-    "user_taxonomy_file": ROOT_DIR / "data" / "generated" / "user_taxonomy.json",
-    "bookmark_assignment_file": ROOT_DIR / "data" / "generated" / "bookmark_taxonomy_assignments.json",
-    "reports_dir": ROOT_DIR / "output" / "reports",
-    "log_file": ROOT_DIR / "logs" / "bookmarks_organizer.log",
-    "duplicate_report_file": ROOT_DIR / "output" / "reports" / "duplicates.json",
-    "broken_links_report_file": ROOT_DIR / "output" / "reports" / "broken_links.json",
-    "confirmation_report_file": ROOT_DIR / "output" / "reports" / "needs_confirmation.json",
-    "review_report_file": ROOT_DIR / "output" / "reports" / "review_queue.json",
+    "bookmark_file": Path("data/bookmarks.html"),
+    "copied_bookmark_file": Path("data/bookmarks.html"),
+    "parsed_file": Path("data/parsed_bookmarks.json"),
+    "enriched_file": Path("data/bookmarks_with_info.json"),
+    "classified_file": Path("data/classified_bookmarks.json"),
+    "clustering_file": Path("data/clustering_result.json"),
+    "html_output": Path("output/organized_bookmarks.html"),
+    "user_taxonomy_file": Path("data/generated/user_taxonomy.json"),
+    "bookmark_assignment_file": Path("data/generated/bookmark_taxonomy_assignments.json"),
+    "reports_dir": Path("output/reports"),
+    "log_file": Path("logs/bookmarks_organizer.log"),
     "fetch_hotspots_report_file": ROOT_DIR / "output" / "reports" / "fetch_hotspots.json",
     "rule_suggestions_report_file": ROOT_DIR / "output" / "reports" / "rule_suggestions.json",
     "quality_report_file": ROOT_DIR / "output" / "reports" / "quality_report.json",
@@ -364,9 +361,7 @@ DEFAULT_PATHS = {
 
 
 def _resolve_path(value: Optional[str | Path], fallback: Path, base_dir: Path) -> Path:
-    if value is None:
-        return fallback
-    candidate = Path(value)
+    candidate = fallback if value is None else Path(value)
     if not candidate.is_absolute():
         candidate = (base_dir / candidate).resolve()
     return candidate
@@ -390,7 +385,7 @@ def normalize_url(url: str, *, keep_fragment: bool = False) -> str:
     except ValueError:
         return candidate
     if hostname:
-        netloc = hostname
+        netloc = f"[{hostname}]" if ":" in hostname else hostname
         if parsed.username:
             userinfo = parsed.username
             if parsed.password:
@@ -745,6 +740,7 @@ def build_signal_pack(bookmark: dict[str, Any]) -> dict[str, Any]:
     time_bucket = _bookmark_time_bucket(bookmark.get("add_date"))
     identity = {
         "saved_title": saved_name,
+        "bookmark_identity": taxonomy_bookmark_identity(bookmark),
         "normalized_url": normalized_url,
         "canonical_identity": canonical_identity,
         "domain": _clean_signal_text(bookmark.get("domain")),
@@ -891,6 +887,8 @@ class PipelineConfig:
             "batch_size": raw.get("fetch_options", {}).get("batch_size", 50),
             "max_retries": raw.get("fetch_options", {}).get("max_retries", 2),
             "force_refetch": raw.get("fetch_options", {}).get("force_refetch", False),
+            "retry_failed_after_hours": raw.get("fetch_options", {}).get("retry_failed_after_hours", 24),
+            "public_only": raw.get("fetch_options", {}).get("public_only", False),
             "origin_warmup_retry": raw.get("fetch_options", {}).get("origin_warmup_retry", True),
             "homepage_on_failure": raw.get("fetch_options", {}).get("homepage_on_failure", True),
             "user_agent": raw.get("fetch_options", {}).get(
@@ -947,26 +945,47 @@ class PipelineConfig:
 
 
 def build_parser(description: str) -> argparse.ArgumentParser:
+    # Some Windows legacy encodings cannot print the status symbols used by the CLI.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="配置文件路径")
     parser.add_argument("--log-level", default=None, help="日志级别，例如 INFO/DEBUG")
     return parser
 
 
-def configure_logging(config: PipelineConfig, level_override: Optional[str] = None) -> logging.Logger:
-    log_file = config.paths.log_file
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+def taxonomy_bookmark_identity(bookmark: dict[str, Any]) -> str:
+    return normalize_bookmark_url(bookmark.get("url") or "") or str(bookmark.get("id") or "")
 
+
+def taxonomy_bookmark_evidence(bookmark: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "identity": taxonomy_bookmark_identity(bookmark),
+        "id": bookmark.get("id"),
+        "title": bookmark.get("name"),
+        "url": bookmark.get("url"),
+        "domain": bookmark.get("domain"),
+        "resource_type": bookmark.get("classification", {}).get("resource_type"),
+    }
+
+
+def configure_logging(config: PipelineConfig, level_override: Optional[str] = None, *, write_file: bool = True) -> logging.Logger:
     logger = logging.getLogger("bookmarks")
-    logger.handlers.clear()
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
     logger.setLevel(getattr(logging, (level_override or config.logging_options.get("level", "INFO")).upper(), logging.INFO))
     logger.propagate = False
 
     formatter = JsonFormatter()
 
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
+    if write_file:
+        log_file = config.paths.log_file
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
 
     if config.logging_options.get("console", True):
         stream_handler = logging.StreamHandler()

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ipaddress
 import json
 import re
 import warnings
 from collections import Counter
+from time import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict
 from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
@@ -44,6 +47,7 @@ PAGE_TYPE_HINT_PATTERNS = {
     "research": ("paper", "research", "publication", "arxiv", "doi", "abstract"),
 }
 RETRYABLE_FETCH_STATUSES = {"timeout", "error", "broken", "skipped"}
+TRANSIENT_REASONS = {"timeout", "dns_connection", "server_error"}
 REVIEW_LABELS = {
     "ok": "可访问",
     "timeout": "访问超时",
@@ -57,6 +61,7 @@ REVIEW_LABELS = {
     "invalid_url": "无效链接/非HTTP",
     "other_error": "其他抓取异常",
     "trusted_access": "受信任站点/疑似反爬",
+    "not_fetched": "未主动抓取",
 }
 DOI_PATTERN = re.compile(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.IGNORECASE)
 
@@ -157,6 +162,8 @@ def normalize_metadata(metadata: dict | None) -> dict:
 
     if status == "success":
         reason_code = "ok"
+    elif status == "not_fetched":
+        reason_code = "not_fetched"
     elif status == "timeout":
         reason_code = "timeout"
     elif status == "broken":
@@ -178,7 +185,7 @@ def normalize_metadata(metadata: dict | None) -> dict:
         "reason_code": reason_code,
         "reason_label": REVIEW_LABELS[reason_code],
         "access_pattern": access_pattern_for_reason(status, reason_code),
-        "review_required": status != "success",
+        "review_required": status not in {"success", "not_fetched"},
         "user_action_required": reason_code in USER_ACTION_REASON_LABELS,
         "user_action_label": USER_ACTION_REASON_LABELS.get(reason_code, ""),
         "status_code": status_code,
@@ -266,11 +273,22 @@ def apply_review_policy(metadata: dict | None, domain: str, review_policy: dict 
     return normalized
 
 
-def should_retry_bookmark(existing: dict | None, force_refetch: bool, review_policy: dict | None = None) -> bool:
+def should_retry_bookmark(
+    existing: dict | None, force_refetch: bool, review_policy: dict | None = None, *,
+    retry_after_hours: float = 0, retry_transient: bool = False,
+) -> bool:
     if force_refetch or not existing:
         return True
     metadata = apply_review_policy(existing.get("metadata", {}), existing.get("domain", ""), review_policy)
-    if not metadata.get("link_health", {}).get("review_required", True):
+    if metadata.get("checkpoint_pending") or metadata.get("fetch_status") == "not_fetched":
+        return True
+    health = metadata["link_health"]
+    if not health.get("review_required", True):
+        return False
+    if retry_transient and health["reason_code"] in TRANSIENT_REASONS:
+        return True
+    attempted = metadata.get("fetched_at_epoch")
+    if retry_after_hours > 0 and isinstance(attempted, (int, float)) and time() - attempted < retry_after_hours * 3600:
         return False
     return metadata.get("fetch_status") in RETRYABLE_FETCH_STATUSES
 
@@ -280,6 +298,8 @@ def _metadata_priority(bookmark: dict, review_policy: dict | None = None) -> int
     status = metadata.get("fetch_status")
     if status == "success":
         return 4
+    if status == "not_fetched":
+        return 0
     if not metadata.get("link_health", {}).get("review_required", True):
         return 3
     if status == "broken":
@@ -290,17 +310,75 @@ def _metadata_priority(bookmark: dict, review_policy: dict | None = None) -> int
 
 
 def bookmark_cache_key(bookmark: dict) -> str:
-    return str(bookmark.get("fetch_normalized_url") or normalize_fetch_url(bookmark.get("url", "")))
+    return normalize_fetch_url(bookmark.get("url") or bookmark.get("fetch_normalized_url") or "")
+
+
+def is_public_bookmark_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").rstrip(".")
+        parsed.port  # Reject invalid port syntax before sending a request.
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not host or parsed.username is not None:
+        return False
+    sensitive_keys = {"token", "access_token", "code", "ticket", "session", "password", "key", "auth", "signature", "sig", "x-amz-signature"}
+    if any(key.lower() in sensitive_keys for key, _ in parse_qsl(parsed.query, keep_blank_values=True)):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." in host and not host.lower().endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa", ".onion"))
+
+
+async def check_public_redirect(_session, _context, params) -> None:
+    location = params.response.headers.get("Location") or params.response.headers.get("URI")
+    if location and not is_public_bookmark_url(urljoin(str(params.response.url), location)):
+        raise aiohttp.InvalidURL(str(params.response.url), "目标重定向不在公开抓取范围")
 
 
 def build_existing_index(bookmarks: list[dict], review_policy: dict | None = None) -> dict[str, dict]:
     index: dict[str, dict] = {}
     for bookmark in bookmarks:
+        if not isinstance(bookmark, dict):
+            continue
         key = bookmark_cache_key(bookmark)
+        metadata = bookmark.get("metadata")
+        if not key or not isinstance(metadata, dict) or not metadata or metadata.get("checkpoint_pending"):
+            continue
         existing = index.get(key)
         if existing is None or _metadata_priority(bookmark, review_policy) >= _metadata_priority(existing, review_policy):
             index[key] = bookmark
     return index
+
+
+def read_fetch_cache(path: Path, review_policy: dict, logger) -> dict[str, dict]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        rows = payload.get("bookmarks", []) + payload.get("retained_bookmarks", [])
+    except (ValueError, AttributeError, TypeError):
+        logger.warning("抓取缓存格式不可用，忽略旧缓存: %s", path)
+        return {}
+    return build_existing_index(rows, review_policy)
+
+
+def write_fetch_payload(output_file: Path, payload: dict) -> None:
+    ensure_parent(output_file)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_file.parent, prefix=f".{output_file.name}.",
+                            suffix=".tmp", delete=False) as handle:
+        temporary_file = Path(handle.name)
+        try:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        except BaseException:
+            handle.close()
+            temporary_file.unlink(missing_ok=True)
+            raise
+    try:
+        temporary_file.replace(output_file)
+    finally:
+        temporary_file.unlink(missing_ok=True)
 
 
 def merge_with_metadata(bookmark: dict, metadata: dict, review_policy: dict | None = None) -> dict:
@@ -316,6 +394,7 @@ def write_fetch_checkpoint(
     *,
     processed_count: int,
     review_policy: dict | None = None,
+    retained_bookmarks: list[dict] | None = None,
 ) -> None:
     """Persist completed batches so a long fetch can resume after interruption."""
     checkpoint_bookmarks = []
@@ -339,16 +418,14 @@ def write_fetch_checkpoint(
     payload = {
         "schema_version": FETCH_OUTPUT_SCHEMA_VERSION,
         "bookmarks": checkpoint_bookmarks,
+        "retained_bookmarks": retained_bookmarks or [],
         "checkpoint": {
             "complete": False,
             "processed_count": processed_count,
             "total_bookmarks": len(bookmarks),
         },
     }
-    ensure_parent(output_file)
-    temporary_file = output_file.with_name(f".{output_file.name}.tmp")
-    temporary_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary_file.replace(output_file)
+    write_fetch_payload(output_file, payload)
 
 
 def fetch_route_configured(proxy_options: dict | None) -> bool:
@@ -1324,36 +1401,56 @@ async def fetch_webpage_info_async(input_file: Path, output_file: Path, options:
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
     }
-    connector = aiohttp.TCPConnector(limit=options["concurrent_limit"], limit_per_host=max(int(options.get("per_host_limit", 0) or 0), 0))
-    existing_bookmarks = []
-    if output_file.exists():
-        try:
-            existing_bookmarks = json.loads(output_file.read_text(encoding="utf-8")).get("bookmarks", [])
-        except json.JSONDecodeError:
-            existing_bookmarks = []
-    existing_index = build_existing_index(existing_bookmarks, review_policy)
+    existing_index = read_fetch_cache(output_file, review_policy, logger)
     ordered_results: list[dict | None] = [None] * total
-    pending: list[tuple[int, dict]] = []
+    pending_by_url: dict[str, list[int]] = {}
     reused_count = 0
+    skipped_by_policy = 0
     explicit_proxy = any(options.get("proxy", {}).get(key) for key in ("http_proxy", "https_proxy", "all_proxy"))
 
     for index, bookmark in enumerate(bookmarks):
-        existing = existing_index.get(bookmark_cache_key(bookmark))
-        if should_retry_bookmark(existing, options["force_refetch"], review_policy):
-            pending.append((index, bookmark))
+        key = bookmark_cache_key(bookmark)
+        existing = existing_index.get(key)
+        if options.get("public_only") and not is_public_bookmark_url(key):
+            if existing and existing["metadata"].get("fetch_status") != "not_fetched":
+                ordered_results[index] = merge_with_metadata(bookmark, existing["metadata"], review_policy)
+                reused_count += 1
+            else:
+                ordered_results[index] = merge_with_metadata(bookmark, {"fetch_status": "not_fetched"}, review_policy)
+                skipped_by_policy += 1
+        elif should_retry_bookmark(
+            existing, options["force_refetch"], review_policy,
+            retry_after_hours=options.get("retry_failed_after_hours", 24),
+            retry_transient=options.get("retry_transient", False),
+        ):
+            pending_by_url.setdefault(key, []).append(index)
         elif existing:
             ordered_results[index] = merge_with_metadata(bookmark, existing.get("metadata", {}), review_policy)
             reused_count += 1
 
+    active_keys = {bookmark_cache_key(bookmark) for bookmark in bookmarks}
+    retained_bookmarks = [
+        {"url": key, "domain": row.get("domain", ""), "metadata": row["metadata"]}
+        for key, row in existing_index.items() if key not in active_keys
+    ]
+    pending = list(pending_by_url.values())
+    processed_count = reused_count + skipped_by_policy
+    connector = aiohttp.TCPConnector(limit=options["concurrent_limit"], limit_per_host=max(int(options.get("per_host_limit", 0) or 0), 0))
+    trace_configs = []
+    if options.get("public_only"):
+        trace = aiohttp.TraceConfig()
+        trace.on_request_redirect.append(check_public_redirect)
+        trace_configs.append(trace)
     async with aiohttp.ClientSession(
         connector=connector,
         headers=headers,
         trust_env=options["proxy"]["enabled"] and options["proxy"]["trust_env"] and not explicit_proxy,
+        trace_configs=trace_configs,
     ) as session:
         for index in range(0, len(pending), options["batch_size"]):
             batch_entries = pending[index:index + options["batch_size"]]
-            batch = [bookmark for _, bookmark in batch_entries]
-            logger.info("抓取进度: %s/%s", reused_count + index, total)
+            batch = [bookmarks[indices[0]] for indices in batch_entries]
+            logger.info("抓取进度: %s/%s", processed_count, total)
             process_batch_signature = inspect.signature(process_batch)
             batch_kwargs: dict[str, Any] = {}
             if "domain_overrides" in process_batch_signature.parameters:
@@ -1370,16 +1467,21 @@ async def fetch_webpage_info_async(input_file: Path, output_file: Path, options:
                 options["proxy"],
                 **batch_kwargs,
             )
-            for (bookmark_index, _), enriched in zip(batch_entries, batch_results):
-                ordered_results[bookmark_index] = enriched
+            for bookmark_indices, enriched in zip(batch_entries, batch_results):
+                metadata = {**enriched["metadata"], "fetched_at_epoch": time()}
+                for bookmark_index in bookmark_indices:
+                    ordered_results[bookmark_index] = merge_with_metadata(bookmarks[bookmark_index], metadata, review_policy)
+                processed_count += len(bookmark_indices)
             write_fetch_checkpoint(
                 output_file,
                 bookmarks,
                 ordered_results,
-                processed_count=reused_count + index + len(batch_entries),
+                processed_count=processed_count,
                 review_policy=review_policy,
+                retained_bookmarks=retained_bookmarks,
             )
-            await asyncio.sleep(options["delay"])
+            if index + len(batch_entries) < len(pending):
+                await asyncio.sleep(options["delay"])
 
     final_results: list[dict] = []
     for index, bookmark in enumerate(bookmarks):
@@ -1423,6 +1525,7 @@ async def fetch_webpage_info_async(input_file: Path, output_file: Path, options:
     final_data = {
         "schema_version": FETCH_OUTPUT_SCHEMA_VERSION,
         "bookmarks": final_results,
+        "retained_bookmarks": retained_bookmarks,
         "stats": {
             "total_bookmarks": total,
             "success_count": success_count,
@@ -1431,7 +1534,10 @@ async def fetch_webpage_info_async(input_file: Path, output_file: Path, options:
             "review_free_count": review_free_count,
             "success_rate": f"{(success_count * 100 / total) if total else 0:.1f}%",
             "reused_count": reused_count,
-            "retried_count": len(pending),
+            "retried_count": sum(map(len, pending)),
+            "requested_url_count": len(pending),
+            "retained_url_count": len(retained_bookmarks),
+            "skipped_by_policy_count": skipped_by_policy,
             "proxy_enabled": options["proxy"]["enabled"],
             "proxy_trust_env": options["proxy"]["trust_env"],
             "trusted_override_count": trusted_override_count,
@@ -1441,8 +1547,7 @@ async def fetch_webpage_info_async(input_file: Path, output_file: Path, options:
             "metadata_schema_version": "site_profile/v1",
         },
     }
-    ensure_parent(output_file)
-    output_file.write_text(json.dumps(final_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_fetch_payload(output_file, final_data)
     return final_data
 
 
@@ -1470,6 +1575,7 @@ def run_fetch_passes(input_file: Path, output_file: Path, options: dict, logger)
 
     direct_retry_options = dict(options)
     direct_retry_options["force_refetch"] = False
+    direct_retry_options["retry_failed_after_hours"] = 0
     direct_retry_options["proxy"] = {
         "enabled": False,
         "trust_env": False,
@@ -1494,8 +1600,7 @@ def run_fetch_passes(input_file: Path, output_file: Path, options: dict, logger)
         "fail_delta": final_stats.get("fail_count", 0) - primary_stats.get("fail_count", 0),
         "review_free_delta": final_stats.get("review_free_count", 0) - primary_stats.get("review_free_count", 0),
     }
-    ensure_parent(output_file)
-    output_file.write_text(json.dumps(final_result, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_fetch_payload(output_file, final_result)
     final_result["_primary_bookmarks"] = list(primary_result.get("bookmarks", []))
     return final_result
 
@@ -1519,6 +1624,10 @@ def main() -> int:
     parser.add_argument("--all-proxy", default=None, help="通用代理地址")
     parser.add_argument("--clear-cache", action="store_true", help="删除抓取缓存后重新开始")
     parser.add_argument("--force-refetch", action="store_true", help="忽略已有成功缓存并全量重抓")
+    parser.add_argument("--retry-failed-after-hours", type=float, default=None, help="失败重试间隔（小时），0 表示立即重试")
+    parser.add_argument("--retry-transient", action="store_true", help="立即重试超时、DNS/连接失败及服务端错误")
+    parser.add_argument("--public-only", action="store_true", help="跳过本地地址和带凭据的 URL")
+    parser.add_argument("--offline", action="store_true", help="只为当前书签读取历史元数据，输出必须另行指定")
     parser.add_argument("--direct-retry-after-proxy", action="store_true", help="代理抓取后，对剩余异常书签自动去代理重试一次")
     args = parser.parse_args()
 
@@ -1534,6 +1643,23 @@ def main() -> int:
         logger.error("输入文件不存在: %s", input_file)
         print(f"错误: 输入文件不存在: {input_file}")
         return 1
+
+    if args.offline:
+        if args.output is None or output_file.resolve() == config.paths.enriched_file.resolve():
+            parser.error("--offline 需要一个独立的 --output，避免覆盖抓取缓存")
+        review_policy = config.fetch_options["review_policy"]
+        index = read_fetch_cache(config.paths.enriched_file, review_policy, logger)
+        data = json.loads(input_file.read_text(encoding="utf-8"))
+        reused = 0
+        for position, bookmark in enumerate(data["bookmarks"]):
+            cached = index.get(bookmark_cache_key(bookmark))
+            if cached and cached["metadata"].get("fetch_status") != "not_fetched":
+                data["bookmarks"][position] = merge_with_metadata(bookmark, cached["metadata"], review_policy)
+                reused += 1
+        data["schema_version"] = FETCH_OUTPUT_SCHEMA_VERSION
+        write_fetch_payload(output_file, data)
+        print(f"✓ 离线复用网页元数据: {reused}/{len(data['bookmarks'])}")
+        return 0
 
     if args.clear_cache and output_file.exists():
         output_file.unlink()
@@ -1552,6 +1678,10 @@ def main() -> int:
         options["max_retries"] = max(args.max_retries, 0)
     if args.force_refetch:
         options["force_refetch"] = True
+    if args.retry_failed_after_hours is not None:
+        options["retry_failed_after_hours"] = max(0, args.retry_failed_after_hours)
+    options["public_only"] = args.public_only or options["public_only"]
+    options["retry_transient"] = args.retry_transient
 
     proxy_options = dict(options.get("proxy", {}))
     if args.use_proxy:
@@ -1583,6 +1713,9 @@ def main() -> int:
     print(f"  成功: {result['stats']['success_count']}/{result['stats']['total_bookmarks']}")
     print(f"  复用缓存: {result['stats']['reused_count']}")
     print(f"  重试抓取: {result['stats']['retried_count']}")
+    print(f"  本轮待联网 URL: {result['stats'].get('requested_url_count', 0)}")
+    print(f"  保留本次输入以外的历史 URL: {result['stats'].get('retained_url_count', 0)}")
+    print(f"  跳过非公开范围: {result['stats'].get('skipped_by_policy_count', 0)}")
     print(f"  免审阅: {result['stats']['review_free_count']}")
     print(f"  受信任站点放行: {result['stats']['trusted_override_count']}")
     print(f"  失效链接: {broken_links_count}")

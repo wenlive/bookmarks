@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
-
-from bs4 import BeautifulSoup
 
 from common import (
     build_parser,
@@ -22,39 +21,76 @@ from common import (
 IGNORED_FOLDERS = {"书签栏", "Bookmarks Bar", "Bookmarks bar", "其他书签", "Other Bookmarks"}
 
 
+class BookmarkExportParser(HTMLParser):
+    """Read folder boundaries from DL tags, including exports with unclosed DT tags."""
+
+    def __init__(self):
+        super().__init__()
+        self.folders: list[str] = []
+        self.pending_folder = ""
+        self.all_folders: set[tuple[str, ...]] = set()
+        self.anchors: list[tuple[dict[str, str], str, list[str]]] = []
+        self.active_tag = ""
+        self.attributes: dict[str, str] = {}
+        self.fragments: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"a", "h3", "dt", "dl"} and self.active_tag:
+            self.handle_endtag(self.active_tag)
+        if tag == "dl":
+            self.folders.append(self.pending_folder)
+            self.pending_folder = ""
+            path = tuple(name for name in self.folders if name)
+            if path:
+                self.all_folders.add(path)
+        elif tag in {"a", "h3", "dt"}:
+            self.pending_folder = ""
+            if tag != "dt":
+                self.active_tag = tag
+                self.attributes = {key: value or "" for key, value in attrs}
+                self.fragments = []
+
+    def handle_data(self, data):
+        if self.active_tag:
+            self.fragments.append(data.strip())
+
+    def handle_endtag(self, tag):
+        if self.active_tag and (tag == self.active_tag or tag == "dl"):
+            title = "".join(self.fragments)
+            if self.active_tag == "h3":
+                toolbar = self.attributes.get("personal_toolbar_folder", "").lower() == "true"
+                root = len(self.folders) <= 1
+                if not (root and (toolbar or title in IGNORED_FOLDERS)):
+                    self.pending_folder = title
+            else:
+                self.anchors.append((self.attributes, title, [name for name in self.folders if name]))
+            self.active_tag = ""
+        if tag == "dl" and self.folders:
+            self.folders.pop()
+            self.pending_folder = ""
+
+
 def parse_bookmarks(html_file: Path) -> dict:
-    content = html_file.read_text(encoding="utf-8")
-    soup = BeautifulSoup(content, "html.parser")
+    parser = BookmarkExportParser()
+    parser.feed(html_file.read_text(encoding="utf-8-sig"))
+    parser.close()
+    if parser.active_tag:
+        parser.handle_endtag(parser.active_tag)
 
     bookmarks = []
     seen_urls = set()
     bookmark_id = 0
-    all_folders = set()
     duplicates = []
 
-    def get_folder_path(a_tag) -> list[str]:
-        path = []
-        current = a_tag.parent
-        while current:
-            if current.name == "dt":
-                h3 = current.find("h3", recursive=False)
-                if h3:
-                    folder_name = h3.get_text(strip=True)
-                    if folder_name and folder_name not in IGNORED_FOLDERS:
-                        path.insert(0, folder_name)
-                        all_folders.add("/".join(path))
-            current = current.parent
-        return path
-
-    for a in soup.find_all("a"):
-        url = a.get("href", "")
-        if not url or url.startswith("javascript:"):
+    for attributes, title, folder_path in parser.anchors:
+        url = attributes.get("href", "")
+        if not url or url.lstrip().lower().startswith("javascript:"):
             continue
 
         bookmark_url_key = normalize_bookmark_url(url)
         fetch_url_key = normalize_fetch_url(url)
         if bookmark_url_key in seen_urls:
-            duplicates.append({"url": url, "name": a.get_text(strip=True)})
+            duplicates.append({"url": url, "name": title})
             continue
         seen_urls.add(bookmark_url_key)
 
@@ -66,15 +102,15 @@ def parse_bookmarks(html_file: Path) -> dict:
         bookmarks.append(
             {
                 "id": f"bookmark_{bookmark_id}",
-                "name": a.get_text(strip=True),
+                "name": title,
                 "url": url,
                 "domain": domain,
                 "fetch_normalized_url": fetch_url_key,
-                "original_folder_path": get_folder_path(a),
-                "add_date": a.get("add_date", ""),
-                "icon": a.get("icon", ""),
-                "description": a.get("description", "") or a.get("desc", ""),
-                "notes": a.get("notes", ""),
+                "original_folder_path": folder_path,
+                "add_date": attributes.get("add_date", ""),
+                "icon": attributes.get("icon", ""),
+                "description": attributes.get("description", "") or attributes.get("desc", ""),
+                "notes": attributes.get("notes", ""),
                 "metadata": {},
             }
         )
@@ -95,11 +131,11 @@ def parse_bookmarks(html_file: Path) -> dict:
             "total_bookmarks": len(bookmarks),
             "duplicate_count": len(duplicates),
             "duplicates": duplicates[:100],
-            "total_folders": len(all_folders),
+            "total_folders": len(parser.all_folders),
             "unique_domains": len(domain_stats),
             "top_domains": dict(sorted(domain_stats.items(), key=lambda item: item[1], reverse=True)[:20]),
             "top_folders": dict(sorted(folder_stats.items(), key=lambda item: item[1], reverse=True)[:20]),
-            "all_folders": sorted(all_folders),
+            "all_folders": sorted("/".join(path) for path in parser.all_folders),
         },
     }
 

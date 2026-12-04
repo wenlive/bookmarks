@@ -28,6 +28,7 @@ from common import (
     is_weak_topic_token,
     load_config_from_args,
     normalize_topic_token,
+    taxonomy_bookmark_identity,
     require_payload_schema,
     signal_family_names,
     signal_pack_sections,
@@ -261,6 +262,10 @@ class BookmarkClassifier:
             for item in self.rules.get("generic_platform_domains", DEFAULT_GENERIC_PLATFORM_DOMAINS)
         } or set(DEFAULT_GENERIC_PLATFORM_DOMAINS)
         self.assignment_index = self._load_assignment_index(assignment_file)
+        self.legacy_assignments = {
+            key: value for key, value in self.assignment_index.items()
+            if value.get("identity_kind") != "bookmark_url"
+        }
 
     @staticmethod
     def _load_assignment_index(assignment_file: Path | None) -> dict[str, dict[str, Any]]:
@@ -631,13 +636,17 @@ class BookmarkClassifier:
         return str(sections["identity"].get("canonical_identity") or bookmark.get("url") or "")
 
     def _lookup_assignment(self, bookmark: dict) -> dict[str, Any] | None:
+        bookmark_identity = taxonomy_bookmark_identity(bookmark)
+        assignment = self.assignment_index.get(bookmark_identity)
+        if assignment and assignment.get("identity_kind") == "bookmark_url":
+            return dict(assignment)
         identity = self._bookmark_identity(bookmark)
-        if identity and identity in self.assignment_index:
-            assignment = dict(self.assignment_index[identity])
+        if identity and identity in self.legacy_assignments:
+            assignment = dict(self.legacy_assignments[identity])
             assignment["canonical_identity"] = identity
             return assignment
         normalized_url = normalize_topic_token(bookmark.get("url", ""))
-        for key, value in self.assignment_index.items():
+        for key, value in self.legacy_assignments.items():
             if normalize_topic_token(key) == normalized_url:
                 assignment = dict(value)
                 assignment["canonical_identity"] = key
@@ -1132,7 +1141,7 @@ class BookmarkClassifier:
         if fetch_status and fetch_status != "success" and fallback_category == self.default_category:
             needs_confirmation_reasons.append("fetch_limited_signal")
         if (
-            (fetch_status == "success" or not fetch_status)
+            (fetch_status in {"success", "not_fetched"} or not fetch_status)
             and not review_required
             and fallback_category == self.default_category
             and dynamic_candidates
@@ -1143,7 +1152,7 @@ class BookmarkClassifier:
         elif (
             fallback_category == self.default_category
             and not review_required
-            and (fetch_status == "success" or not fetch_status)
+            and (fetch_status in {"success", "not_fetched"} or not fetch_status)
             and dynamic_candidates
         ):
             confirmation_bucket = "rule_gap"
@@ -1161,8 +1170,12 @@ class BookmarkClassifier:
             link_health,
         )
         if llm_assignment_applied:
+            assignment_signal = (
+                "identity.bookmark_identity" if llm_assignment.get("identity_kind") == "bookmark_url"
+                else "identity.canonical_identity"
+            )
             used_signal_families = sorted(set(used_signal_families + ["identity"]))
-            used_signal_fields = sorted(set(used_signal_fields + ["identity.canonical_identity"]))
+            used_signal_fields = sorted(set(used_signal_fields + [assignment_signal]))
         top_decision_drivers = self._build_top_decision_drivers(
             rule_candidates,
             resource_type,
@@ -1177,7 +1190,7 @@ class BookmarkClassifier:
                 {
                     "driver": "llm_cluster_assignment",
                     "summary": fallback_category,
-                    "signal_fields": ["identity.canonical_identity"],
+                    "signal_fields": [assignment_signal],
                 },
             )
             top_decision_drivers = top_decision_drivers[:4]
@@ -1216,6 +1229,7 @@ class BookmarkClassifier:
                         "domain": signal_sections["identity"].get("domain"),
                         "registrable_domain": signal_sections["identity"].get("registrable_domain"),
                         "canonical_identity": signal_sections["identity"].get("canonical_identity"),
+                        "bookmark_identity": taxonomy_bookmark_identity(bookmark),
                     },
                     "content": {
                         "preferred_title": signal_sections["content"].get("preferred_title"),
